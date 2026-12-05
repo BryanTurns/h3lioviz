@@ -1,6 +1,6 @@
 {
   "name": "h3lioviz",
-  "version": "2.3.5",
+  "version": "2.6.1",
   "engines": {
     "node": ">=20.19.3 <21"
   },
@@ -134,7 +134,7 @@
       "main"
     ],
     "output": "src/assets/markdown/CHANGELOG.md",
-    "startingVersion": "2.3.4",
+    "startingVersion": "2.6.1",
     "template": "changelog-template.hbs",
     "unreleased": false
   }

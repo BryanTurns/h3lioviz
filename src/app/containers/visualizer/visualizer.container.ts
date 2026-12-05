@@ -10,7 +10,7 @@ import { decompressFromEncodedURIComponent } from 'lz-string';
 import moment from 'moment';
 import { BehaviorSubject, Subject } from 'rxjs';
 import { Subscription } from 'rxjs/internal/Subscription';
-import { debounceTime, distinctUntilChanged } from 'rxjs/operators';
+import { debounceTime, distinctUntilChanged, first } from 'rxjs/operators';
 import { IPlotParams } from 'scicharts';
 import { ConfigLabels, DEFAULT_SITE_CONFIG, ICmeMetadata, IModelMetadata, ISiteConfig } from 'src/app/models';
 import {
@@ -20,7 +20,7 @@ import {
 } from 'src/app/services';
 import { environment } from 'src/environments/environment';
 
-import { RunSelectorDialogComponent } from './components';
+import { RunErrorDialogComponent, RunSelectorDialogComponent } from './components';
 
 // change these values if the height of the header or footer changes
 const headerFooterHeight = 44 + 28;
@@ -87,6 +87,7 @@ export class VisualizerComponent implements AfterViewInit, OnInit, OnDestroy {
     // dimensions are [ width, height ]
     windowDimensions: number[];
     protected _cmeMetadata: ICmeMetadata;
+    catalogLoading$ = new BehaviorSubject<boolean>(true);
 
     @HostListener('window:resize')
     onResize() {
@@ -98,19 +99,12 @@ export class VisualizerComponent implements AfterViewInit, OnInit, OnDestroy {
     constructor() {
         this._laspNavService.setAlwaysSticky(true);
 
-        // get catalog on visualizer load
-        this._catalogService.getCatalog().subscribe( catalog => {
-            // sort catalog by `creation`, then sort by `run_id`to ensure consistent ordering
-            catalog.sort( ( a, b ) =>
-                moment(b['creation']).valueOf() - moment(a['creation']).valueOf() || b['run_id'] - (a['run_id'])
-            );
-            const formattedCatalog = this._catalogService.formatCatalog(catalog);
-            this._catalogService.catalog$.next(formattedCatalog);
-            this._catalogService.runTitles = Array.from(this._catalogService.catalog$.value).reduce( (aggregator, run) => {
-                const time = moment.utc( run['creation'] ).format('YYYY-MM-DDTHH');
-                aggregator[ run['run_id'] ] = `${time} (${run.institute} #${run.run_id})`;
-                return aggregator;
-            }, {});
+        // get catalog on visualizer load and set catalogLoading$ to false when complete
+        // if it is desired to load the catalog on app load, move this call to the catalog service
+        this._catalogService.getCatalog().subscribe({
+            complete: () => {
+                this.catalogLoading$.next(false);
+            }
         });
 
         const queryParamMap = this._activatedRoute.snapshot.queryParamMap;
@@ -173,13 +167,18 @@ export class VisualizerComponent implements AfterViewInit, OnInit, OnDestroy {
         this.subscriptions.push(
             this._catalogService.catalog$.subscribe( catalog => {
                 this.catalog = catalog;
+            })
+        );
+
+        // decide once, on the first catalog page: the run list adds later pages itself
+        this.subscriptions.push(
+            this._catalogService.catalog$.pipe(
+                first( catalog => catalog != null )
+            ).subscribe(() => {
                 // if waiting for aws server, open the dialog so the user has something to do
                 setTimeout(() => {
-                    if ( (this.catalog && !this.runId$.value ) ||
-                        (this.catalog && !this.pvServerStarted) ) {
+                    if ( ( !this.runId$.value || !this.pvServerStarted ) && !this.dialog.openDialogs.length ) {
                         this.openDialog();
-                    } else {
-                        this.dialog.closeAll();
                     }
                 }, 0);
             })
@@ -326,9 +325,11 @@ export class VisualizerComponent implements AfterViewInit, OnInit, OnDestroy {
             timeIndex = timeIndex ?? defaultTimeIndex;
             this.setTimestep( timeIndex );
             // after everything is loaded, trigger equatorial slice snapping if applicable
-            if ( this.siteConfig[ ConfigLabels.layers]?.lonSliceType ) {
-                const lonSliceType = this.siteConfig[ ConfigLabels.layers ].lonSliceType;
-                this.pvView?.get().session.call('pv.h3lioviz.snap_solar_plane', [ lonSliceType ]);
+            // (read the current config, and send the server's name for the plane as the slices panel does)
+            const lonSliceType = this._siteConfigService.getSiteConfig()[ ConfigLabels.layers ]?.lonSliceType;
+            if ( lonSliceType ) {
+                const plane = lonSliceType === 'solar-equator' ? 'equator' : 'ecliptic';
+                this.pvView?.get().session.call('pv.h3lioviz.snap_solar_plane', [ plane ]);
             }
         });
     }
@@ -420,13 +421,30 @@ export class VisualizerComponent implements AfterViewInit, OnInit, OnDestroy {
                 (error.data ? error.data.exception + ' ': 'unknown error loading ') + runId;
             // remove bad runId and allow user to try again…
             this.updateRunId( null );
+            // remove the runId from the site config and sessionStorage so it doesn't load again on refresh
+            this._siteConfigService.updateSiteConfig({ [ConfigLabels.runId]: undefined });
+            // remove the run from the run list, so it opens with no run selected and cannot load the failed run again
+            this.selectedRunMetadata = undefined;
+            // close any list opened during the load first
+            this.dialog.closeAll();
+            const runTitle = this._catalogService.runTitles?.[ runId ] ?? runId;
+            // show a dialog with the error message and then reopen the run list so the user can try again
+            this.dialog.open(RunErrorDialogComponent, {
+                data: { message: `Run ${runTitle} could not be loaded.` },
+                disableClose: true
+            }).afterClosed().subscribe(() => this.openDialog());
         });
     }
 
-    // opens if AWS server is starting up to give the user something to do
+    // opens the run list: while the AWS server starts or from the run button
     openDialog(): void {
         const dialogRef = this.dialog.open(RunSelectorDialogComponent, {
-            data: { selectedRun: this.selectedRunMetadata, catalog: this.catalog, screenDimensions: this.windowDimensions },
+            data: {
+                catalog: this.catalog,
+                catalogLoading$: this.catalogLoading$,
+                screenDimensions: this.windowDimensions,
+                selectedRun: this.selectedRunMetadata
+            },
             disableClose: !this.runId$.value
         });
         dialogRef.afterClosed().subscribe( result => {

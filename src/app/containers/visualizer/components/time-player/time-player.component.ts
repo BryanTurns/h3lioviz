@@ -53,16 +53,18 @@ export class TimePlayerComponent implements AfterViewInit, OnChanges, OnDestroy 
     timeScale: d3.ScaleLinear<number, number>;
     timestepDebouncer: Subject<number> = new Subject<number>();
 
-    // instead of directly updating the crosshair position, use this Subject to throttle updates
-    private _xTimestampSubject: Subject<number> = new Subject<number>();
     private _frameUrl: string;
     private _lastWheel = 0;
     private _player: FrameStreamPlayer;
     private _pointerDown = false;
-    // Until then, an image push repeats the time step the stream last showed
+    // until then, an image push repeats the time step the stream last showed
     private _repeatPushUntil = 0;
-    // Whether playback since play was pressed comes from the frame stream
+    // the time step on screen while the frame stream plays
+    private _streamIndex: number;
+    // whether playback since play was pressed comes from the frame stream
     private _streamPlayback = false;
+    // instead of directly updating the crosshair position, use this Subject to throttle updates
+    private _xTimestampSubject: Subject<number> = new Subject<number>();
 
     @HostListener('window:resize')
     onResize() {
@@ -121,7 +123,7 @@ export class TimePlayerComponent implements AfterViewInit, OnChanges, OnDestroy 
             this.subscriptions.push(
                 // subscribe to image push events, triggered when a new image is received from paraview
                 this.session.subscribe('viewport.image.push.subscription', () => {
-                    // While the frame stream plays, the frames it shows drive time and capture
+                    // while the frame stream plays, the frames it shows drive time and capture
                     if ( this._streamPlayback ) {
                         return;
                     }
@@ -369,9 +371,10 @@ export class TimePlayerComponent implements AfterViewInit, OnChanges, OnDestroy 
         this._showTime( newIndex );
     }
 
-    /** Play from the frame stream, or step through time steps on servers without it */
+    /** play from the frame stream, or step through time steps on servers without it */
     startPlaying() {
         this._streamPlayback = true;
+        this._streamIndex = this.timeIndex;
         this._player.play( this.timeIndex, this.timeTicks.length - 1 ).then( ( started ) => {
             if ( !started ) {
                 this._streamPlayback = false;
@@ -401,12 +404,6 @@ export class TimePlayerComponent implements AfterViewInit, OnChanges, OnDestroy 
         this._playingService.playing$.next(!playingStatus);
     }
 
-    /** find the closest tick value to a given timestamp */
-    private _getNearestTick( timestamp: number ): number {
-        const nearestTimestamp = this.findNearestValue( timestamp, this.timeTicks );
-        return this.timeTicks.indexOf( nearestTimestamp );
-    }
-
     private _createPlayer() {
         this._player = new FrameStreamPlayer( this.session, {
             display: ( index, image ) => this._displayFrame( index, image ),
@@ -418,7 +415,7 @@ export class TimePlayerComponent implements AfterViewInit, OnChanges, OnDestroy 
             interacting: () => this._pointerDown || performance.now() - this._lastWheel < 400
         });
 
-        // A stream ended by dragging or zooming the view starts again once the user stops
+        // a stream ended by dragging or zooming the view starts again once the user stops
         const listen = ( type: string, listener: () => void ) => this.subscriptions.push(
             fromEvent( this.pvContentElement, type, { passive: true } ).subscribe( listener )
         );
@@ -433,6 +430,7 @@ export class TimePlayerComponent implements AfterViewInit, OnChanges, OnDestroy 
         URL.revokeObjectURL( this._frameUrl );
         this._frameUrl = url;
         this.timeIndex = index;
+        this._streamIndex = index;
         this._showTime( index );
         if ( this.makeImageArray ) {
             this.imageArray.push( URL.createObjectURL( image ) );
@@ -440,7 +438,13 @@ export class TimePlayerComponent implements AfterViewInit, OnChanges, OnDestroy 
         }
     }
 
-    /** Move the crosshairs and the image plots to a time step */
+    /** find the closest tick value to a given timestamp */
+    private _getNearestTick( timestamp: number ): number {
+        const nearestTimestamp = this.findNearestValue( timestamp, this.timeTicks );
+        return this.timeTicks.indexOf( nearestTimestamp );
+    }
+
+    /** move the crosshairs and the image plots to a time step */
     private _showTime( index: number ) {
         const timestamp = this.timeTicks[index];
         this._xTimestampSubject.next(timestamp);
@@ -449,7 +453,7 @@ export class TimePlayerComponent implements AfterViewInit, OnChanges, OnDestroy 
         }
     }
 
-    /** The view is on the stream's last rendered frame: set the server to the frame on screen */
+    /** the view is on the stream's last rendered frame: set the server to the frame on screen */
     private _stopStreamPlayback() {
         if ( !this._streamPlayback ) {
             return;
@@ -457,8 +461,10 @@ export class TimePlayerComponent implements AfterViewInit, OnChanges, OnDestroy 
         this._streamPlayback = false;
         this._player.stop();
         this._plotsService.setXyPosition( this.plotId, this.timeTicks[this.timeIndex] * 1000 );
-        // The server renders the frame on screen again: it was captured already
-        this._repeatPushUntil = performance.now() + 2000;
+        if ( this.timeIndex === this._streamIndex ) {
+            // the server renders the frame on screen again, and it was captured already
+            this._repeatPushUntil = performance.now() + 2000;
+        }
         this.updateTime.emit( this.timeIndex );
     }
 }

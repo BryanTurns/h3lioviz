@@ -1,3 +1,45 @@
+const RATES = [ 1, 2, 4, 8, 16, 32 ];
+// pick rates at most this share of the measured capacity, to leave headroom
+const RATE_HEADROOM = 0.8;
+// frames to buffer before playing, and how long the buffer must stay full
+// before the rate rises
+const START_FRAMES = 3;
+const RISE_AFTER_MS = 3000;
+// the server allows at most 64 frames ahead
+const MAX_WINDOW = 48;
+const MIN_WINDOW = 4;
+// frames whose render times estimate the server's capacity
+const WORK_SAMPLES = 8;
+// quiet time after the user stops interacting before a stream ended by the
+// interaction starts again
+const RESTART_QUIET_MS = 400;
+// how often a frame held while the user interacts checks whether to go on
+const HOLD_CHECK_MS = 50;
+const TOPIC = 'pv.h3lioviz.frames';
+
+export interface IFrameSession {
+    call: ( method: string, args: any[] ) => Promise<any>;
+    subscribe: ( topic: string, callback: ( args: any[] ) => void ) => { unsubscribe: () => void };
+}
+
+export interface IFramePlayerHost {
+    /** show the frame of a time step */
+    display: ( index: number, image: Blob ) => void;
+    /** playback ended by itself: the last frame was shown, or the stream failed */
+    finished: () => void;
+    /** image size in pixels, [ width, height ] */
+    size: () => [ number, number ];
+    /** whether the user is dragging or zooming the view */
+    interacting: () => boolean;
+}
+
+interface IFrame {
+    index: number;
+    image: Blob;
+    workTime: number;
+    arrived: number;
+}
+
 /**
  * Plays time steps from the server's frame stream (pv.h3lioviz.frames.* in
  * h3lioviz-server), which renders frames ahead of the client so a distant
@@ -8,50 +50,6 @@
  * buffer runs dry, and rises a step when the buffer stays full and the
  * server has room.
  */
-
-const RATES = [ 1, 2, 4, 8, 16, 32 ];
-// Pick rates at most this share of the measured capacity, to leave headroom
-const RATE_HEADROOM = 0.8;
-// Frames to buffer before playing, and how long the buffer must stay full
-// before the rate rises
-const START_FRAMES = 3;
-const RISE_AFTER_MS = 3000;
-// The server allows at most 64 frames ahead
-const MAX_WINDOW = 48;
-const MIN_WINDOW = 4;
-// Frames whose render times estimate the server's capacity
-const WORK_SAMPLES = 8;
-// Quiet time after the user stops interacting before a stream ended by the
-// interaction starts again
-const RESTART_QUIET_MS = 400;
-// How often a frame held while the user interacts checks whether to go on
-const HOLD_CHECK_MS = 50;
-const TOPIC = 'pv.h3lioviz.frames';
-
-export interface IFrameSession {
-    call: ( method: string, args: any[] ) => Promise<any>;
-    subscribe: ( topic: string, callback: ( args: any[] ) => void ) => { unsubscribe: () => void };
-}
-
-export interface IFramePlayerHost {
-    /** Show the frame of a time step */
-    display: ( index: number, image: Blob ) => void;
-    /** Playback ended by itself: the last frame was shown, or the stream failed */
-    finished: () => void;
-    /** Image size in pixels, [ width, height ] */
-    size: () => [ number, number ];
-    /** Whether the user is dragging or zooming the view */
-    interacting: () => boolean;
-}
-
-interface IFrame {
-    stream: number;
-    index: number;
-    image: Blob;
-    workTime: number;
-    arrived: number;
-}
-
 export class FrameStreamPlayer {
     rate = RATES[2];
 
@@ -63,11 +61,12 @@ export class FrameStreamPlayer {
     private _lastIndex: number;
     private _minFrames = START_FRAMES;
     private _nextAt = 0;
-    private _pending: IFrame[] = [];
+    private _pending: any[] = [];
     private _rateChosen = false;
     private _restartTimer: ReturnType<typeof setTimeout>;
     private _rttMs = 200;
     private _running = false;
+    private _startCount = 0;
     private _starting = false;
     private _stream: number;
     private _streamDone = false;
@@ -111,7 +110,7 @@ export class FrameStreamPlayer {
         return true;
     }
 
-    /** Stop playing, leaving the last frame shown on screen */
+    /** stop playing, leaving the last frame shown on screen */
     stop(): void {
         if ( !this._running ) {
             return;
@@ -142,6 +141,7 @@ export class FrameStreamPlayer {
         this._minFrames = Math.min( START_FRAMES, this._lastIndex - this._displayedIndex );
         this._window = this._windowFor( this._rateChosen ? this.rate : RATES[3] );
         this._starting = true;
+        const startCount = ++this._startCount;
         const sent = performance.now();
         let reply: { stream: number };
         try {
@@ -151,17 +151,20 @@ export class FrameStreamPlayer {
                 window: this._window
             } ] );
         } finally {
-            this._starting = false;
+            if ( startCount === this._startCount ) {
+                this._starting = false;
+            }
         }
-        // The call takes one round trip, and the server renders only after it
-        this._rttMs = performance.now() - sent;
-        if ( !this._running ) {
+        // stopped, and perhaps started again, while waiting for the reply
+        if ( !this._running || startCount !== this._startCount ) {
             this._session.call( 'pv.h3lioviz.frames.stop', [ reply.stream ] ).catch( () => undefined );
             return;
         }
+        // the call takes one round trip, and the server renders only after it
+        this._rttMs = performance.now() - sent;
         this._stream = reply.stream;
         this._given = this._window + this._displayedCount;
-        this._pending.filter( frame => frame.stream === this._stream ).forEach( frame => this._add( frame ) );
+        this._pending.forEach( message => this._receive( message ) );
         this._pending = [];
         this._grant();
     }
@@ -170,21 +173,22 @@ export class FrameStreamPlayer {
         if ( !this._running || message == null ) {
             return;
         }
+        if ( this._starting ) {
+            // the message came before the reply that names its stream
+            this._pending.push( message );
+            return;
+        }
+        if ( message.stream !== this._stream ) {
+            return;
+        }
         if ( message.type === 'frame' ) {
-            const frame: IFrame = {
-                stream: message.stream,
+            this._add({
                 index: message.index,
                 image: message.image,
                 workTime: message.workTime,
                 arrived: performance.now()
-            };
-            if ( this._starting ) {
-                // The frame came before the reply that names its stream
-                this._pending.push( frame );
-            } else if ( frame.stream === this._stream ) {
-                this._add( frame );
-            }
-        } else if ( message.type === 'end' && message.stream === this._stream ) {
+            });
+        } else if ( message.type === 'end' ) {
             this._ended( message.reason, message.message, message.index );
         }
     }
@@ -213,12 +217,12 @@ export class FrameStreamPlayer {
             }
             return;
         }
-        // The frames buffered show what the view showed before the change
+        // the frames buffered show what the view showed before the change
         this._buffer = [];
         clearTimeout( this._timer );
         this._timer = undefined;
         if ( reason === 'changed' ) {
-            // The stream rendered ahead of the screen. The server puts the
+            // the stream rendered ahead of the screen. The server puts the
             // view back on the time shown in the client's last ack; if a
             // frame shown since was not acked yet, set the view to it
             if ( serverIndex !== this._displayedIndex ) {
@@ -256,17 +260,22 @@ export class FrameStreamPlayer {
         this._tick();
     }
 
-    private _tick = (): void => {
+    private _tick(): void {
         this._timer = undefined;
         if ( !this._running ) {
             return;
         }
         const now = performance.now();
         if ( this._host.interacting() ) {
-            // Hold the frame on screen. Its ack reached the server before the
+            if ( this._streamDone ) {
+                // the server ends only a running stream when the view changes, so drop the frames left here
+                this._ended( 'changed' );
+                return;
+            }
+            // hold the frame on screen. Its ack reached the server before the
             // interaction did, so the server puts the view back on it
             this._nextAt = now;
-            this._timer = setTimeout( this._tick, HOLD_CHECK_MS );
+            this._timer = setTimeout( () => this._tick(), HOLD_CHECK_MS );
             return;
         }
         const frame = this._buffer.shift();
@@ -290,11 +299,11 @@ export class FrameStreamPlayer {
         const interval = 1000 / this.rate;
         this._nextAt += interval;
         if ( this._nextAt < now - interval ) {
-            // Behind by more than a frame (a busy or hidden tab): don't rush
+            // behind by more than a frame (a busy or hidden tab): don't rush
             this._nextAt = now;
         }
-        this._timer = setTimeout( this._tick, Math.max( 0, this._nextAt - now ) );
-    };
+        this._timer = setTimeout( () => this._tick(), Math.max( 0, this._nextAt - now ) );
+    }
 
     private _stall(): void {
         const lower = RATES.filter( rate => rate < this.rate && rate <= RATE_HEADROOM * this._capacity() );
@@ -336,7 +345,7 @@ export class FrameStreamPlayer {
         this._grant();
     }
 
-    /** Frames per second the server renders, from recent render times */
+    /** frames per second the server renders, from recent render times */
     private _capacity(): number {
         if ( this._workTimes.length === 0 ) {
             return Infinity;
@@ -346,7 +355,7 @@ export class FrameStreamPlayer {
         return median > 0 ? 1000 / median : Infinity;
     }
 
-    /** Frames allowed ahead: enough to cover a round trip, plus a second of play */
+    /** frames allowed ahead: enough to cover a round trip, plus a second of play */
     private _windowFor( rate: number ): number {
         const frames = Math.ceil( this._rttMs / 1000 * rate ) + Math.ceil( rate ) + 2;
         return Math.min( MAX_WINDOW, Math.max( MIN_WINDOW, frames ) );

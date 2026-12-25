@@ -103,7 +103,7 @@ describe('FrameStreamPlayer', () => {
     it('limits the first rate by how fast frames arrive', async() => {
         const player = new FrameStreamPlayer( session, host );
         await player.play( 0, 20 );
-        // The server renders fast, but frames arrive 0.4 s apart
+        // the server renders fast, but frames arrive 0.4 s apart
         session.frame( 1, 1, 10 );
         now += 400;
         session.frame( 1, 2, 10 );
@@ -122,10 +122,10 @@ describe('FrameStreamPlayer', () => {
         advance( 125 );
         const acked = session.called( 'pv.h3lioviz.frames.ack' ).reduce( ( sum, [ , count ] ) => sum + count, 0 );
         expect( shown.length ).toBe( 3 );
-        // At 8 fps with no round trip, 10 frames may be ahead of the one shown
+        // at 8 fps with no round trip, 10 frames may be ahead of the one shown
         const [ options ] = session.called( 'pv.h3lioviz.frames.start' )[0];
         expect( options.window + acked - shown.length ).toBe( 10 );
-        // Every frame shown is acked with its index
+        // every frame shown is acked with its index
         const acks = session.called( 'pv.h3lioviz.frames.ack' );
         expect( acks.length ).toBe( 3 );
         expect( acks.map( ([ , , index ]) => index ) ).toEqual([ 1, 2, 3 ]);
@@ -137,7 +137,7 @@ describe('FrameStreamPlayer', () => {
         [ 1, 2, 3 ].forEach( index => session.frame( 1, index, 100 ) );
         expect( player.rate ).toBe( 8 );
         advance( 125 * 3 );
-        // The fourth frame is late: a stall
+        // the fourth frame is late: a stall
         expect( shown ).toEqual([ 1, 2, 3 ]);
         expect( player.rate ).toBe( 4 );
         session.frame( 1, 4, 100 );
@@ -158,7 +158,7 @@ describe('FrameStreamPlayer', () => {
         now += 250;
         session.frame( 1, index++, 30 );
         expect( player.rate ).toBe( 2 );
-        // Keep the buffer well stocked for over three seconds
+        // keep the buffer well stocked for over three seconds
         for ( let step = 0; step < 10; step++ ) {
             session.frame( 1, index++, 30 );
             session.frame( 1, index++, 30 );
@@ -174,7 +174,7 @@ describe('FrameStreamPlayer', () => {
         expect( shown ).toEqual([ 1 ]);
         interacting = true;
         session.end( 1, 'changed' );
-        // The view goes back to the time on screen, and buffered frames are dropped
+        // the view goes back to the time on screen, and buffered frames are dropped
         expect( session.called( 'pv.time.index.set' ) ).toEqual([ [ 1 ] ]);
         advance( 2000 );
         expect( shown ).toEqual([ 1 ]);
@@ -185,7 +185,7 @@ describe('FrameStreamPlayer', () => {
         const starts = session.called( 'pv.h3lioviz.frames.start' );
         expect( starts.length ).toBe( 2 );
         expect( starts[1][0].start ).toBe( 2 );
-        // Frames of the old stream are ignored
+        // frames of the old stream are ignored
         session.frame( 1, 2 );
         [ 2, 3, 4 ].forEach( index => session.frame( 2, index ) );
         expect( shown ).toEqual([ 1, 2 ]);
@@ -233,5 +233,43 @@ describe('FrameStreamPlayer', () => {
         await player.play( 0, 40 );
         session.end( 1, 'error' );
         expect( finished ).toBe( 1 );
+    });
+
+    it('keeps playing when an earlier start is answered late', async() => {
+        const replies: ( ( reply: { stream: number } ) => void )[] = [];
+        spyOn( session, 'call' ).and.callFake( ( method, args ) => {
+            session.calls.push([ method, args ]);
+            return method === 'pv.h3lioviz.frames.start' ?
+                new Promise( resolve => replies.push( resolve ) ) : Promise.resolve( undefined );
+        });
+        const player = new FrameStreamPlayer( session, host );
+        const first = player.play( 0, 40 );
+        player.stop();
+        const second = player.play( 0, 40 );
+        replies[0]({ stream: 1 });
+        await first;
+        session.end( 1, 'replaced' );
+        expect( finished ).toBe( 0 );
+        // frames can come before the reply that names their stream
+        session.frame( 2, 1 );
+        replies[1]({ stream: 2 });
+        await second;
+        [ 2, 3 ].forEach( index => session.frame( 2, index ) );
+        expect( shown ).toEqual([ 1 ]);
+    });
+
+    it('drops the last buffered frames when the user interacts after the stream is done', async() => {
+        const player = new FrameStreamPlayer( session, host );
+        await player.play( 0, 4 );
+        [ 1, 2, 3, 4 ].forEach( index => session.frame( 1, index ) );
+        session.end( 1, 'done' );
+        interacting = true;
+        advance( 1000 );
+        expect( session.called( 'pv.time.index.set' ) ).toEqual([ [ 1 ] ]);
+        interacting = false;
+        advance( 400 );
+        await Promise.resolve();
+        expect( shown ).toEqual([ 1 ]);
+        expect( session.called( 'pv.h3lioviz.frames.start' )[1][0].start ).toBe( 2 );
     });
 });

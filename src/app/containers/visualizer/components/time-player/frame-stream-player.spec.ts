@@ -22,7 +22,7 @@ class FakeSession implements IFrameSession {
         return { unsubscribe: () => this.callback = undefined };
     }
 
-    frame( stream: number, index: number, workTime = 50 ) {
+    frame( stream: number, index: number, workTime = 200 ) {
         this.callback([ { type: 'frame', stream, index, image: new Blob(), workTime } ]);
     }
 
@@ -52,7 +52,6 @@ describe('FrameStreamPlayer', () => {
         jasmine.clock().install();
         now = 1000;
         spyOn( performance, 'now' ).and.callFake( () => now );
-        spyOn( console, 'info' );
         session = new FakeSession();
         shown = [];
         finished = 0;
@@ -73,8 +72,6 @@ describe('FrameStreamPlayer', () => {
         session.unregistered = true;
         const player = new FrameStreamPlayer( session, host );
         expect( await player.play( 0, 10 ) ).toBe( false );
-        expect( player.supported ).toBe( false );
-        expect( player.active ).toBe( false );
         expect( await player.play( 0, 10 ) ).toBe( false );
         expect( session.called( 'pv.h3lioviz.frames.start' ).length ).toBe( 1 );
     });
@@ -84,7 +81,6 @@ describe('FrameStreamPlayer', () => {
         expect( await player.play( 3, 10 ) ).toBe( true );
         const [ options ] = session.called( 'pv.h3lioviz.frames.start' )[0];
         expect( options.start ).toBe( 4 );
-        expect( options.count ).toBe( 7 );
         expect( options.size ).toEqual([ 800, 600 ]);
     });
 
@@ -102,7 +98,6 @@ describe('FrameStreamPlayer', () => {
         advance( 125 * 3 );
         expect( shown ).toEqual([ 1, 2, 3, 4, 5 ]);
         expect( finished ).toBe( 1 );
-        expect( player.active ).toBe( false );
     });
 
     it('limits the first rate by how fast frames arrive', async() => {
@@ -118,19 +113,19 @@ describe('FrameStreamPlayer', () => {
     });
 
     it('acks frames as they are shown, keeping its window', async() => {
-        const player = new FrameStreamPlayer( session, host, 4 );
+        const player = new FrameStreamPlayer( session, host );
         await player.play( 0, 30 );
-        const [ options ] = session.called( 'pv.h3lioviz.frames.start' )[0];
-        const window: number = options.window;
         for ( let index = 1; index <= 3; index++ ) {
-            session.frame( 1, index );
+            session.frame( 1, index, 100 );
         }
-        advance( 250 );
-        advance( 250 );
+        advance( 125 );
+        advance( 125 );
         const acked = session.called( 'pv.h3lioviz.frames.ack' ).reduce( ( sum, [ , count ] ) => sum + count, 0 );
         expect( shown.length ).toBe( 3 );
-        expect( window + acked - shown.length ).toBe( window );
-        // Every frame shown is acked with its index, even without new credits
+        // At 8 fps with no round trip, 10 frames may be ahead of the one shown
+        const [ options ] = session.called( 'pv.h3lioviz.frames.start' )[0];
+        expect( options.window + acked - shown.length ).toBe( 10 );
+        // Every frame shown is acked with its index
         const acks = session.called( 'pv.h3lioviz.frames.ack' );
         expect( acks.length ).toBe( 3 );
         expect( acks.map( ([ , , index ]) => index ) ).toEqual([ 1, 2, 3 ]);
@@ -153,7 +148,7 @@ describe('FrameStreamPlayer', () => {
     });
 
     it('raises the rate when the buffer stays full and the server has room', async() => {
-        const player = new FrameStreamPlayer( session, host, undefined );
+        const player = new FrameStreamPlayer( session, host );
         await player.play( 0, 60 );
         // 30 ms renders: capacity 33 fps; arrivals 0.25 s apart fit 2 fps
         let index = 1;
@@ -172,16 +167,8 @@ describe('FrameStreamPlayer', () => {
         expect( player.rate ).toBeGreaterThan( 2 );
     });
 
-    it('keeps a pinned rate', async() => {
-        const player = new FrameStreamPlayer( session, host, 6 );
-        await player.play( 0, 40 );
-        [ 1, 2, 3 ].forEach( index => session.frame( 1, index, 10 ) );
-        advance( 1000 );
-        expect( player.rate ).toBe( 6 );
-    });
-
     it('restarts from the shown frame after a change, once the user stops interacting', async() => {
-        const player = new FrameStreamPlayer( session, host, 4 );
+        const player = new FrameStreamPlayer( session, host );
         await player.play( 0, 40 );
         [ 1, 2, 3 ].forEach( index => session.frame( 1, index ) );
         expect( shown ).toEqual([ 1 ]);
@@ -205,7 +192,7 @@ describe('FrameStreamPlayer', () => {
     });
 
     it('holds the frame on screen while the user interacts', async() => {
-        const player = new FrameStreamPlayer( session, host, 4 );
+        const player = new FrameStreamPlayer( session, host );
         await player.play( 0, 40 );
         [ 1, 2, 3, 4 ].forEach( index => session.frame( 1, index ) );
         expect( shown ).toEqual([ 1 ]);
@@ -218,7 +205,7 @@ describe('FrameStreamPlayer', () => {
     });
 
     it('leaves the time to the server when it went back to the frame on screen', async() => {
-        const player = new FrameStreamPlayer( session, host, 4 );
+        const player = new FrameStreamPlayer( session, host );
         await player.play( 0, 40 );
         [ 1, 2, 3 ].forEach( index => session.frame( 1, index ) );
         session.end( 1, 'changed', 1 );
@@ -228,12 +215,12 @@ describe('FrameStreamPlayer', () => {
         expect( session.called( 'pv.h3lioviz.frames.start' ).length ).toBe( 2 );
     });
 
-    it('stops the stream and reports the frame on screen', async() => {
-        const player = new FrameStreamPlayer( session, host, 4 );
+    it('stops the stream', async() => {
+        const player = new FrameStreamPlayer( session, host );
         await player.play( 5, 40 );
         [ 6, 7, 8 ].forEach( index => session.frame( 1, index ) );
         advance( 250 );
-        expect( player.stop() ).toBe( 7 );
+        player.stop();
         expect( session.called( 'pv.h3lioviz.frames.stop' ) ).toEqual([ [ 1 ] ]);
         advance( 1000 );
         expect( shown ).toEqual([ 6, 7 ]);
@@ -242,10 +229,9 @@ describe('FrameStreamPlayer', () => {
 
     it('finishes when the stream fails', async() => {
         spyOn( console, 'error' );
-        const player = new FrameStreamPlayer( session, host, 4 );
+        const player = new FrameStreamPlayer( session, host );
         await player.play( 0, 40 );
         session.end( 1, 'error' );
         expect( finished ).toBe( 1 );
-        expect( player.active ).toBe( false );
     });
 });

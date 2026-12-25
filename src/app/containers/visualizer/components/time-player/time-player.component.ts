@@ -5,16 +5,12 @@ import { LaspZipDownloaderService } from 'lasp-zip-downloader';
 import { reject } from 'lodash';
 import { QUALITY_HIGH } from 'mediabunny';
 import moment from 'moment';
-import { Subject, Subscription } from 'rxjs';
+import { fromEvent, Subject, Subscription } from 'rxjs';
 import { debounceTime, distinctUntilChanged, filter, throttleTime } from 'rxjs/operators';
 import { ImageViewerService, IPlot, PlotsService, StatusService } from 'scicharts';
 import { PlayingService } from 'src/app/services';
 
-import { FrameStreamPlayer, PINNED_RATE } from './frame-stream-player';
-
-// Frame image URLs kept alive after they are replaced on screen, for image
-// capture to read
-const KEPT_FRAME_URLS = 4;
+import { FrameStreamPlayer } from './frame-stream-player';
 
 @Component({
     selector: 'swt-time-player',
@@ -59,7 +55,7 @@ export class TimePlayerComponent implements AfterViewInit, OnChanges, OnDestroy 
 
     // instead of directly updating the crosshair position, use this Subject to throttle updates
     private _xTimestampSubject: Subject<number> = new Subject<number>();
-    private _frameUrls: string[] = [];
+    private _frameUrl: string;
     private _lastWheel = 0;
     private _player: FrameStreamPlayer;
     private _pointerDown = false;
@@ -67,7 +63,6 @@ export class TimePlayerComponent implements AfterViewInit, OnChanges, OnDestroy 
     private _repeatPushUntil = 0;
     // Whether playback since play was pressed comes from the frame stream
     private _streamPlayback = false;
-    private _viewListeners: [ string, EventListener ][] = [];
 
     @HostListener('window:resize')
     onResize() {
@@ -133,7 +128,22 @@ export class TimePlayerComponent implements AfterViewInit, OnChanges, OnDestroy 
                     const repeat = performance.now() < this._repeatPushUntil;
                     this._repeatPushUntil = 0;
                     if ( this.makeImageArray && !repeat ) {
-                        this._captureDisplayedImage();
+                        // wait a beat for the image to update in the pvContentElement
+                        setTimeout(async() => {
+                            // get the blob url from the img src in the pvContentElement
+                            const imgSrc = this.pvContentElement.querySelector('img').src;
+                            // Fetch and store the image binary
+                            try {
+                                const result = await fetch(imgSrc);
+                                const blob = await result.blob();
+                                const blobUrl = URL.createObjectURL(blob);
+                                this.imageArray.push(blobUrl);
+                            } catch (error) {
+                                console.error('Error fetching image binary:', error);
+                            }
+                            // keep track of the timesteps for the images for the file name
+                            this.imageTimesteps.push( this.timeTicks[this.timeIndex] );
+                        }, 0);
                     }
                     // keep timeIndex in sync when new image is received
                     this.session.call('pv.time.index.get', []).then( (timeIndex) => {
@@ -236,8 +246,7 @@ export class TimePlayerComponent implements AfterViewInit, OnChanges, OnDestroy 
         }
         this.subscriptions.forEach( subscription => subscription.unsubscribe() );
         this._player?.dispose();
-        this._viewListeners.forEach( ([ type, listener ]) => this.pvContentElement?.removeEventListener( type, listener ) );
-        this._frameUrls.forEach( url => URL.revokeObjectURL( url ) );
+        URL.revokeObjectURL( this._frameUrl );
     }
 
     clearImageArray() {
@@ -362,17 +371,11 @@ export class TimePlayerComponent implements AfterViewInit, OnChanges, OnDestroy 
 
     /** Play from the frame stream, or step through time steps on servers without it */
     startPlaying() {
-        if ( !this._player || this._player.supported === false ) {
-            this.playNextTimestep();
-            return;
-        }
         this._streamPlayback = true;
         this._player.play( this.timeIndex, this.timeTicks.length - 1 ).then( ( started ) => {
             if ( !started ) {
                 this._streamPlayback = false;
-                if ( this._playingService.playing$.value === true ) {
-                    this.playNextTimestep();
-                }
+                this.playNextTimestep();
             }
         }).catch( ( error ) => {
             console.error( 'Could not start the frame stream', error );
@@ -404,25 +407,6 @@ export class TimePlayerComponent implements AfterViewInit, OnChanges, OnDestroy 
         return this.timeTicks.indexOf( nearestTimestamp );
     }
 
-    private _captureDisplayedImage() {
-        // wait a beat for the image to update in the pvContentElement
-        setTimeout(async() => {
-            // get the blob url from the img src in the pvContentElement
-            const imgSrc = this.pvContentElement.querySelector('img').src;
-            // Fetch and store the image binary
-            try {
-                const result = await fetch(imgSrc);
-                const blob = await result.blob();
-                const blobUrl = URL.createObjectURL(blob);
-                this.imageArray.push(blobUrl);
-            } catch (error) {
-                console.error('Error fetching image binary:', error);
-            }
-            // keep track of the timesteps for the images for the file name
-            this.imageTimesteps.push( this.timeTicks[this.timeIndex] );
-        }, 0);
-    }
-
     private _createPlayer() {
         this._player = new FrameStreamPlayer( this.session, {
             display: ( index, image ) => this._displayFrame( index, image ),
@@ -432,34 +416,27 @@ export class TimePlayerComponent implements AfterViewInit, OnChanges, OnDestroy 
                 return [ width, height ];
             },
             interacting: () => this._pointerDown || performance.now() - this._lastWheel < 400
-        }, PINNED_RATE );
+        });
 
         // A stream ended by dragging or zooming the view starts again once the user stops
-        const listeners: [ string, EventListener ][] = [
-            [ 'pointerdown', () => this._pointerDown = true ],
-            [ 'pointerup', () => this._pointerDown = false ],
-            [ 'pointercancel', () => this._pointerDown = false ],
-            [ 'pointerleave', () => this._pointerDown = false ],
-            [ 'wheel', () => this._lastWheel = performance.now() ]
-        ];
-        listeners.forEach( ([ type, listener ]) => this.pvContentElement.addEventListener( type, listener, { passive: true } ) );
-        this._viewListeners = listeners;
+        const listen = ( type: string, listener: () => void ) => this.subscriptions.push(
+            fromEvent( this.pvContentElement, type, { passive: true } ).subscribe( listener )
+        );
+        listen( 'pointerdown', () => this._pointerDown = true );
+        [ 'pointerup', 'pointercancel', 'pointerleave' ].forEach( type => listen( type, () => this._pointerDown = false ) );
+        listen( 'wheel', () => this._lastWheel = performance.now() );
     }
 
     private _displayFrame( index: number, image: Blob ) {
-        const img = this.pvContentElement.querySelector('img');
-        if ( img ) {
-            const url = URL.createObjectURL( image );
-            img.src = url;
-            this._frameUrls.push( url );
-            if ( this._frameUrls.length > KEPT_FRAME_URLS ) {
-                URL.revokeObjectURL( this._frameUrls.shift() );
-            }
-        }
+        const url = URL.createObjectURL( image );
+        this.pvContentElement.querySelector('img').src = url;
+        URL.revokeObjectURL( this._frameUrl );
+        this._frameUrl = url;
         this.timeIndex = index;
         this._showTime( index );
         if ( this.makeImageArray ) {
-            this._captureDisplayedImage();
+            this.imageArray.push( URL.createObjectURL( image ) );
+            this.imageTimesteps.push( this.timeTicks[index] );
         }
     }
 
@@ -478,14 +455,10 @@ export class TimePlayerComponent implements AfterViewInit, OnChanges, OnDestroy 
             return;
         }
         this._streamPlayback = false;
-        const index = this._player.stop();
-        if ( index == null ) {
-            return;
-        }
-        this.timeIndex = index;
-        this._plotsService.setXyPosition( this.plotId, this.timeTicks[index] * 1000 );
+        this._player.stop();
+        this._plotsService.setXyPosition( this.plotId, this.timeTicks[this.timeIndex] * 1000 );
         // The server renders the frame on screen again: it was captured already
         this._repeatPushUntil = performance.now() + 2000;
-        this.updateTime.emit( index );
+        this.updateTime.emit( this.timeIndex );
     }
 }

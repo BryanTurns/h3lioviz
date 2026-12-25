@@ -6,10 +6,10 @@
  * Frames are buffered and shown at a steady rate from RATES. The rate starts
  * from what the server can render and what arrives, drops a step when the
  * buffer runs dry, and rises a step when the buffer stays full and the
- * server has room. A pinned rate (?fps=) turns the adapting off.
+ * server has room.
  */
 
-export const RATES = [ 1, 2, 4, 8, 16, 32 ];
+const RATES = [ 1, 2, 4, 8, 16, 32 ];
 // Pick rates at most this share of the measured capacity, to leave headroom
 const RATE_HEADROOM = 0.8;
 // Frames to buffer before playing, and how long the buffer must stay full
@@ -26,34 +26,7 @@ const WORK_SAMPLES = 8;
 const RESTART_QUIET_MS = 400;
 // How often a frame held while the user interacts checks whether to go on
 const HOLD_CHECK_MS = 50;
-const JPEG_QUALITY = 90;
-// How often the frame rate on screen is logged while playing
-const REPORT_EVERY_MS = 2000;
 const TOPIC = 'pv.h3lioviz.frames';
-const PINNED_RATE_KEY = 'h3lioviz-fps';
-
-/**
- * The rate pinned with ?fps=N, kept for the browser tab so a reload keeps it
- * (?fps=auto clears it). Read when this module loads: the app soon replaces
- * the page's query string with its own settings.
- */
-export const PINNED_RATE = readPinnedRate();
-
-function readPinnedRate(): number | undefined {
-    const value = new URLSearchParams( window.location.search ).get( 'fps' );
-    let stored = value;
-    try {
-        if ( value !== null ) {
-            sessionStorage.setItem( PINNED_RATE_KEY, value );
-        } else {
-            stored = sessionStorage.getItem( PINNED_RATE_KEY );
-        }
-    } catch {
-        // storage blocked: the URL's value still applies to this page
-    }
-    const rate = Number( stored );
-    return stored !== null && Number.isFinite( rate ) && rate > 0 ? rate : undefined;
-}
 
 export interface IFrameSession {
     call: ( method: string, args: any[] ) => Promise<any>;
@@ -80,9 +53,7 @@ interface IFrame {
 }
 
 export class FrameStreamPlayer {
-    /** undefined until a stream is tried; false once the server lacks the API */
-    supported: boolean | undefined;
-    rate: number;
+    rate = RATES[2];
 
     private _buffer: IFrame[] = [];
     private _displayedIndex: number;
@@ -94,14 +65,13 @@ export class FrameStreamPlayer {
     private _nextAt = 0;
     private _pending: IFrame[] = [];
     private _rateChosen = false;
-    private _reportCount = 0;
-    private _reportSince: number;
     private _restartTimer: ReturnType<typeof setTimeout>;
     private _rttMs = 200;
     private _running = false;
     private _starting = false;
     private _stream: number;
     private _streamDone = false;
+    private _supported = true;
     private _subscription: { unsubscribe: () => void };
     private _timer: ReturnType<typeof setTimeout>;
     private _window = MIN_WINDOW;
@@ -109,20 +79,9 @@ export class FrameStreamPlayer {
 
     constructor(
         private _session: IFrameSession,
-        private _host: IFramePlayerHost,
-        private _pinnedRate?: number
+        private _host: IFramePlayerHost
     ) {
-        this.rate = _pinnedRate ?? RATES[2];
         this._subscription = this._session.subscribe( TOPIC, ( args ) => this._receive( args[0] ) );
-    }
-
-    get active(): boolean {
-        return this._running;
-    }
-
-    /** The index of the frame on screen, while playing */
-    get displayedIndex(): number {
-        return this._displayedIndex;
     }
 
     /**
@@ -130,41 +89,42 @@ export class FrameStreamPlayer {
      * without playing, if the server has no frame stream.
      */
     async play( fromIndex: number, lastIndex: number ): Promise<boolean> {
-        if ( this.supported === false || fromIndex >= lastIndex ) {
+        if ( !this._supported || fromIndex >= lastIndex ) {
             return false;
         }
         this._running = true;
         this._displayedIndex = fromIndex;
         this._displayedCount = 0;
         this._lastIndex = lastIndex;
-        this._rateChosen = this._pinnedRate != null;
+        this._rateChosen = false;
         this._workTimes = [];
-        this._reportSince = undefined;
         try {
             await this._start();
         } catch ( error ) {
             this._running = false;
             if ( String( error?.message ?? error ).includes( 'Unregistered method' ) ) {
-                this.supported = false;
+                this._supported = false;
                 return false;
             }
             throw error;
         }
-        this.supported = true;
         return true;
     }
 
-    /** Stop playing; returns the index of the frame left on screen */
-    stop(): number {
+    /** Stop playing, leaving the last frame shown on screen */
+    stop(): void {
         if ( !this._running ) {
-            return this._displayedIndex;
+            return;
         }
         this._running = false;
-        this._endStream();
         clearTimeout( this._timer );
         clearTimeout( this._restartTimer );
         this._timer = undefined;
-        return this._displayedIndex;
+        this._buffer = [];
+        if ( this._stream !== undefined ) {
+            this._session.call( 'pv.h3lioviz.frames.stop', [ this._stream ] ).catch( () => undefined );
+            this._stream = undefined;
+        }
     }
 
     dispose(): void {
@@ -173,7 +133,6 @@ export class FrameStreamPlayer {
     }
 
     private async _start(): Promise<void> {
-        const start = this._displayedIndex + 1;
         const [ width, height ] = this._host.size();
         this._buffer = [];
         this._pending = [];
@@ -187,12 +146,9 @@ export class FrameStreamPlayer {
         let reply: { stream: number };
         try {
             reply = await this._session.call( 'pv.h3lioviz.frames.start', [ {
-                view: '-1',
                 size: [ Math.round( width ), Math.round( height ) ],
-                start,
-                count: this._lastIndex - start + 1,
-                window: this._window,
-                quality: JPEG_QUALITY
+                start: this._displayedIndex + 1,
+                window: this._window
             } ] );
         } finally {
             this._starting = false;
@@ -331,7 +287,6 @@ export class FrameStreamPlayer {
         }
         this._grant( true );
         this._rise( now );
-        this._report( now );
         const interval = 1000 / this.rate;
         this._nextAt += interval;
         if ( this._nextAt < now - interval ) {
@@ -342,19 +297,14 @@ export class FrameStreamPlayer {
     };
 
     private _stall(): void {
-        if ( this._pinnedRate == null ) {
-            const lower = RATES.filter( rate => rate < this.rate && rate <= RATE_HEADROOM * this._capacity() );
-            this._setRate( lower.length ? lower[lower.length - 1] : RATES[0], 'buffer ran dry' );
-        }
+        const lower = RATES.filter( rate => rate < this.rate && rate <= RATE_HEADROOM * this._capacity() );
+        this._setRate( lower.length ? lower[lower.length - 1] : RATES[0] );
         const remaining = this._lastIndex - this._displayedIndex;
         this._minFrames = Math.min( remaining, Math.max( 2, Math.ceil( this.rate / 2 ) ) );
         this._fullSince = undefined;
     }
 
     private _rise( now: number ): void {
-        if ( this._pinnedRate != null ) {
-            return;
-        }
         if ( this._buffer.length < Math.max( 2, Math.ceil( this.rate ) ) ) {
             this._fullSince = undefined;
             return;
@@ -362,7 +312,7 @@ export class FrameStreamPlayer {
         this._fullSince = this._fullSince ?? now;
         const next = RATES[ RATES.indexOf( this.rate ) + 1 ];
         if ( next !== undefined && now - this._fullSince >= RISE_AFTER_MS && RATE_HEADROOM * this._capacity() >= next ) {
-            this._setRate( next, 'buffer stayed full' );
+            this._setRate( next );
             this._fullSince = undefined;
         }
     }
@@ -377,42 +327,13 @@ export class FrameStreamPlayer {
         }
         const limit = Math.min( this._capacity(), arrivalRate );
         const fitting = RATES.filter( rate => rate <= RATE_HEADROOM * limit );
-        this._setRate( fitting.length ? fitting[fitting.length - 1] : RATES[0], 'first frames' );
+        this._setRate( fitting.length ? fitting[fitting.length - 1] : RATES[0] );
     }
 
-    private _setRate( rate: number, why: string ): void {
-        if ( rate !== this.rate ) {
-            // eslint-disable-next-line no-console -- for developers tuning playback; not a problem worth a warning
-            console.info(
-                `[frames] ${this.rate} -> ${rate} fps (${why}; server capacity ` +
-                `${this._capacity().toFixed( 1 )} fps, round trip ${Math.round( this._rttMs )} ms)`
-            );
-        }
+    private _setRate( rate: number ): void {
         this.rate = rate;
         this._window = this._windowFor( rate );
         this._grant();
-    }
-
-    /** Log the frame rate on screen, counting stalls, every REPORT_EVERY_MS */
-    private _report( now: number ): void {
-        if ( this._reportSince === undefined ) {
-            this._reportSince = now;
-            this._reportCount = 0;
-            return;
-        }
-        this._reportCount++;
-        const elapsed = now - this._reportSince;
-        if ( elapsed < REPORT_EVERY_MS ) {
-            return;
-        }
-        // eslint-disable-next-line no-console -- for developers tuning playback; not a problem worth a warning
-        console.info(
-            `[frames] showing ${( this._reportCount * 1000 / elapsed ).toFixed( 1 )} fps ` +
-            `(target ${this.rate}${this._pinnedRate != null ? ', pinned' : ''}; ${this._buffer.length} buffered; ` +
-            `server capacity ${this._capacity().toFixed( 1 )} fps; round trip ${Math.round( this._rttMs )} ms)`
-        );
-        this._reportSince = now;
-        this._reportCount = 0;
     }
 
     /** Frames per second the server renders, from recent render times */
@@ -445,15 +366,6 @@ export class FrameStreamPlayer {
             this._given += more;
             this._session.call( 'pv.h3lioviz.frames.ack', [ this._stream, more, this._displayedIndex ] ).catch( () => undefined );
         }
-    }
-
-    private _endStream(): void {
-        if ( this._stream !== undefined ) {
-            this._session.call( 'pv.h3lioviz.frames.stop', [ this._stream ] ).catch( () => undefined );
-            this._stream = undefined;
-        }
-        this._buffer = [];
-        this._pending = [];
     }
 
     private _finish(): void {
